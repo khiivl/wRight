@@ -29,7 +29,8 @@
     <string name="card_highlight_subtitle">Shared with companion apps in persist.sys.wright.highlight_color. Needs root</string>
     <string name="toggle_same_as_buttons">Same as buttons</string>
 
-    <string name="section_can">Vehicle (CAN, via wFabia)</string>
+    <string name="card_can_title">Vehicle (CAN, via wFabia)</string>
+    <string name="card_can_subtitle">Headlights and dimmer from the car\'s CAN bus. Off: wRight leaves wFabia alone</string>
     <string name="card_can_lights_title">Headlights from CAN</string>
     <string name="card_can_lights_subtitle">Lights state from the car\'s CAN bus via wFabia, no ILL wire needed</string>
     <string name="card_dimmer_title">Dimmer</string>

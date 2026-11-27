@@ -91,7 +91,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean lightsFromCan() {
-        return Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, false);
+        return Prefs.getBool(this, Prefs.KEY_CAN_ENABLED, false) && Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, false);
     }
 
     private interface Check {
@@ -109,6 +109,7 @@ public class MainActivity extends AppCompatActivity {
         colorApplyThread.start();
         colorApplyHandler = new android.os.Handler(colorApplyThread.getLooper());
 
+        Prefs.migrate(this);
         inflateAndBindContentView();
 
         ContextCompat.startForegroundService(this, new Intent(this, WRightService.class));
@@ -378,16 +379,21 @@ public class MainActivity extends AppCompatActivity {
                     });
                 });
 
-        // the CAN integration is an internal feature: its own section at the very bottom, below the status and import/export
+        // the CAN integration is an internal feature: its own section at the very bottom, below the status and import/export.
+        // Its master switch is all that shows while it is off.
         targetContainer = canContainer;
-        addCard(R.string.card_can_lights_title, R.string.card_can_lights_subtitle,
+        addCard(R.string.card_can_title, R.string.card_can_subtitle,
+                Prefs.KEY_CAN_ENABLED, false, R.color.card_lights_override, 100f, null);
+
+        View lights = addCard(R.string.card_can_lights_title, R.string.card_can_lights_subtitle,
                 Prefs.KEY_LIGHTS_FROM_CAN, false, R.color.card_lights_override, basis, null);
 
         // next to "Headlights from CAN": the two share a row in landscape
-        addCard(R.string.card_dimmer_night_title, R.string.card_dimmer_night_subtitle,
+        View dimmerNight = addCard(R.string.card_dimmer_night_title, R.string.card_dimmer_night_subtitle,
                 Prefs.KEY_DIMMER_NIGHT_ONLY, true, R.color.card_backlight, basis, null);
+        View pair = pairCards(lights, dimmerNight, landscape);
 
-        addCard(R.string.card_dimmer_title, R.string.card_dimmer_subtitle,
+        View dimmer = addCard(R.string.card_dimmer_title, R.string.card_dimmer_subtitle,
                 Prefs.KEY_DIMMER_ENABLED, false, R.color.card_backlight, 100f, faderRow -> {
                     // the display's night range on this unit is small (0..15), so the display faders use the raw 0..255 scale
                     addFader(faderRow, getString(R.string.fader_display_min), 1, 60, 1,
@@ -407,6 +413,41 @@ public class MainActivity extends AppCompatActivity {
                             R.color.card_backlight,
                             v -> Prefs.putInt(this, Prefs.KEY_DIMMER_BUTTONS_MAX, v));
                 });
+
+        canFeatureCards = new View[]{pair, dimmer};
+        updateCanCardsVisibility();
+    }
+
+    /** Moves two cards without faders into one row of their own: side by side and equally tall in landscape, one above
+     *  the other in portrait. */
+    private View pairCards(View first, View second, boolean landscape) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        row.setBaselineAligned(false);
+        for (View card : new View[]{first, second}) {
+            targetContainer.removeView(card);
+            if (landscape) {
+                // the shorter card fills the height of the taller one
+                card.findViewById(R.id.card_root).getLayoutParams().height = ViewGroup.LayoutParams.MATCH_PARENT;
+                row.addView(card, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            } else {
+                row.addView(card, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+        }
+        FlexboxLayout.LayoutParams lp = new FlexboxLayout.LayoutParams(
+                FlexboxLayout.LayoutParams.MATCH_PARENT, FlexboxLayout.LayoutParams.WRAP_CONTENT);
+        lp.setFlexBasisPercent(1f);
+        targetContainer.addView(row, lp);
+        return row;
+    }
+
+    /** the cards under the CAN master switch */
+    private View[] canFeatureCards = {};
+
+    private void updateCanCardsVisibility() {
+        int visibility = Prefs.getBool(this, Prefs.KEY_CAN_ENABLED, false) ? View.VISIBLE : View.GONE;
+        for (View card : canFeatureCards) card.setVisibility(visibility);
     }
 
     private interface FaderBuilder {
@@ -438,6 +479,7 @@ public class MainActivity extends AppCompatActivity {
                 Prefs.putBool(this, prefKey, checked);
                 faderRow.setAlpha(checked ? 1f : 0.35f);
                 if (Prefs.KEY_DARK_MODE_ENABLED.equals(prefKey)) updateLightsOverrideAvailability();
+                if (Prefs.KEY_CAN_ENABLED.equals(prefKey)) updateCanCardsVisibility();
             });
             faderRow.setAlpha(switchView.isChecked() ? 1f : 0.35f);
         }

@@ -240,6 +240,7 @@ public class WRightService extends Service implements LocationListener,
                     && ("false".equals(SysProp.get("persist.sys.headlight_enable", "")) || BacklightColorControl.isStoredOff()));
         }
 
+        Prefs.migrate(this);
         Prefs.get(this).registerOnSharedPreferenceChangeListener(this);
 
         createNotificationChannel();
@@ -297,7 +298,7 @@ public class WRightService extends Service implements LocationListener,
         // the gate opens.
         startTickLoop();
         // the vehicle pipe and the dimmer start again; until wFabia's state is fresh the last known lights state holds
-        if (pipe != null) pipe.start();
+        if (pipe != null && canEnabled()) pipe.start();
         updateDimmerLoop();
         bgHandler.postDelayed(startGpsRunnable, WAKE_GPS_DELAY_MS);
         bgHandler.postDelayed(wakeConfigRunnable, WAKE_CONFIG_DELAY_MS);
@@ -310,7 +311,7 @@ public class WRightService extends Service implements LocationListener,
         applyGateOpen = false;
         // With the ILL wire in charge the dimmed colour goes into what the head unit restores from on its next start, so a
         // restore comes back dim, and releaseButtons leaves the strip alone while the ignition is off.
-        if (!canMode() && headlightsOn && lastDimmedRgb != -1 && Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false)) {
+        if (!canMode() && headlightsOn && lastDimmedRgb != -1 && dimmerOn()) {
             Prefs.putInt(this, PREF_LAST_DIMMED_RGB, lastDimmedRgb);
             BacklightColorControl.apply(lastDimmedRgb, true);
         }
@@ -751,10 +752,31 @@ public class WRightService extends Service implements LocationListener,
         Log.i(TAG, "head unit handed back from CAN mode");
     }
 
+    /** the master switch of the CAN section */
+    private boolean canEnabled() {
+        return Prefs.getBool(this, Prefs.KEY_CAN_ENABLED, false);
+    }
+
+    private boolean dimmerOn() {
+        return canEnabled() && Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false);
+    }
+
     /** wRight decides the lights from the CAN state (not the MCU's own wire): switched on, and the pipe exists. The state may
      *  be invalid - then the lights are off. */
     private boolean canMode() {
-        return Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, false) && pipe != null;
+        return canEnabled() && Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, false) && pipe != null;
+    }
+
+    /** the master switch was flipped: connect to wFabia, or let go of it and forget what it said */
+    private void followMasterSwitch() {
+        if (pipe == null) return;
+        if (canEnabled()) {
+            pipe.start();
+        } else {
+            pipe.stop();
+            canValid = false;
+            canLightsOn = false;
+        }
     }
 
     /** the CAN lights state is usable: canMode, and wFabia's state is fresh and valid */
@@ -772,7 +794,7 @@ public class WRightService extends Service implements LocationListener,
     /** the wheel drives the button backlight: enabled, wFabia's state is fresh and the lights are on, day or night
      *  (the "dimmer only at night" option applies to the display only) */
     private boolean buttonsActive() {
-        if (!Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false)) return false;
+        if (!dimmerOn()) return false;
         return pipe != null && pipe.isFresh() && canValid && canLightsOn;
     }
 
@@ -790,7 +812,7 @@ public class WRightService extends Service implements LocationListener,
     };
 
     private void updateDimmerLoop() {
-        boolean want = Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false) && accOn;
+        boolean want = dimmerOn() && accOn;
         if (want && !dimmerLoopRunning) {
             dimmerLoopRunning = true;
             bgHandler.post(dimmerRunnable);
@@ -857,7 +879,7 @@ public class WRightService extends Service implements LocationListener,
 
     /** the colour for the strip on ACC_ON: the last dimmed one if the dimmer is on and the lights were on at ACC_OFF, else -1 */
     private int wakeDimmedColour() {
-        if (!headlightsOn || !Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false)) return -1;
+        if (!headlightsOn || !dimmerOn()) return -1;
         if (lastDimmedRgb == -1) lastDimmedRgb = Prefs.getInt(this, PREF_LAST_DIMMED_RGB, -1);
         return lastDimmedRgb;
     }
@@ -1374,15 +1396,17 @@ public class WRightService extends Service implements LocationListener,
                 BrightnessControl.forgetWrites();
             }
             if (Prefs.KEY_DARK_MODE_ENABLED.equals(key) && darkModeOn()) ConfigServiceControl.disableStockAutoDarkMode(this);
+            if (Prefs.KEY_CAN_ENABLED.equals(key)) followMasterSwitch();
             updateDimmerLoop();
-            if (Prefs.KEY_LIGHTS_FROM_CAN.equals(key) && !canMode()) forceSystemHeadlight(wireHeadlights);
+            // either switch can start or end "the CAN state decides the lights"; only a unit set up for that is handed back
+            boolean modeKey = Prefs.KEY_LIGHTS_FROM_CAN.equals(key) || Prefs.KEY_CAN_ENABLED.equals(key);
+            boolean handBack = modeKey && !canMode() && Prefs.getBool(this, Prefs.KEY_CAN_HOLDS_UNIT, false);
+            if (handBack) forceSystemHeadlight(wireHeadlights);
             pollHeadlight();
-            if (Prefs.KEY_LIGHTS_FROM_CAN.equals(key)) {
-                if (canMode()) {
-                    applyCanStrip();
-                } else {
-                    releaseUnit();
-                }
+            if (handBack) {
+                releaseUnit();
+            } else if (modeKey && canMode()) {
+                applyCanStrip();
             }
             recomputeAndApply(true);
         });

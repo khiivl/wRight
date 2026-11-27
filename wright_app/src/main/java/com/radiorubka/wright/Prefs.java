@@ -30,6 +30,8 @@ public class Prefs {
     public static final String KEY_SUNRISE_OFFSET_MIN = "sunrise_offset_min"; // -30..30
     public static final String KEY_SUNSET_OFFSET_MIN = "sunset_offset_min"; // -30..30
 
+    // The master switch of the CAN section: while it is off nothing connects to wFabia and none of the settings below act.
+    public static final String KEY_CAN_ENABLED = "can_enabled";                   // default false, see migrate()
     // Headlights without the ILL wire. The CAN lights state comes from wFabia (VehiclePipeClient). While it is fresh it alone
     // decides "headlights on", and wRight passes the state on to the MCU (McuControl) and to persist.sys.headlight_enable.
     public static final String KEY_LIGHTS_FROM_CAN = "lights_from_can";           // default false
@@ -68,6 +70,14 @@ public class Prefs {
 
     public static SharedPreferences get(Context ctx) {
         return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+    }
+
+    /** Settings that appeared after an install already had others. Called before anything reads them. */
+    public static void migrate(Context ctx) {
+        // the master switch came after the features it controls: it starts on where one of them was in use
+        if (!get(ctx).contains(KEY_CAN_ENABLED)) {
+            putBool(ctx, KEY_CAN_ENABLED, getBool(ctx, KEY_LIGHTS_FROM_CAN, false) || getBool(ctx, KEY_DIMMER_ENABLED, false));
+        }
     }
 
     public static boolean getBool(Context ctx, String key, boolean def) {
@@ -127,6 +137,10 @@ public class Prefs {
             else if (value instanceof Integer) editor.putInt(key, (Integer) value);
             else if (value instanceof Double) editor.putFloat(key, ((Double) value).floatValue());
             else if (value instanceof String) editor.putString(key, (String) value);
+        }
+        // a backup from before the master switch that uses a CAN feature needs it on
+        if (!obj.has(KEY_CAN_ENABLED) && (obj.optBoolean(KEY_LIGHTS_FROM_CAN) || obj.optBoolean(KEY_DIMMER_ENABLED))) {
+            editor.putBoolean(KEY_CAN_ENABLED, true);
         }
         editor.apply();
     }
