@@ -21,13 +21,14 @@ public class Prefs {
     public static final String KEY_BRIGHTNESS_ENABLED = "brightness_enabled";
     public static final String KEY_BRIGHTNESS_MIN = "brightness_min"; // 1-100 (%)
     public static final String KEY_BRIGHTNESS_MAX = "brightness_max"; // 1-100 (%)
+    public static final String KEY_BRIGHTNESS_KEEP_FULL = "brightness_keep_full"; // default false: 100% all day, no curve
     public static final String KEY_BACKLIGHT_COLOR = "backlight_color"; // 0xRRGGBB
     public static final String KEY_SUNRISE_OFFSET_MIN = "sunrise_offset_min"; // -30..30
     public static final String KEY_SUNSET_OFFSET_MIN = "sunset_offset_min"; // -30..30
 
     // Headlights without the ILL wire. The CAN lights state comes from wFabia (VehiclePipeClient). While it is fresh it alone
     // decides "headlights on", and wRight passes the state on to the MCU (McuControl) and to persist.sys.headlight_enable.
-    public static final String KEY_LIGHTS_FROM_CAN = "lights_from_can";           // default true
+    public static final String KEY_LIGHTS_FROM_CAN = "lights_from_can";           // default false
     // The dimmer wheel drives the display brightness and the button backlight while the lights are on.
     public static final String KEY_DIMMER_ENABLED = "dimmer_enabled";             // default false
     public static final String KEY_DIMMER_NIGHT_ONLY = "dimmer_night_only";       // default true
@@ -41,6 +42,10 @@ public class Prefs {
     // transition) - see WRightService's edge-detection logic. -1 = never captured yet.
     public static final String KEY_SAVED_NIGHT_HEADLIGHT_BRIGHTNESS = "saved_night_headlight_brightness";
     public static final String KEY_SAVED_NIGHT_NO_HEADLIGHT_BRIGHTNESS = "saved_night_no_headlight_brightness";
+
+    // the head unit is set up for the CAN lights (headlight detection, black stored colour) and has to be handed back
+    // when that mode is off. The service's own bookkeeping, not a setting.
+    public static final String KEY_CAN_HOLDS_UNIT = "can_holds_unit";
 
     public static final String KEY_LAST_LAT = "last_lat";
     public static final String KEY_LAST_LON = "last_lon";

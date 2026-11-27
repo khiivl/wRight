@@ -129,6 +129,16 @@ public class WRightService extends Service implements LocationListener,
     private static final long DIMMER_LOOP_MS = 40, BUTTONS_MIN_GAP_MS = 60;
     private static final String PROP_HEADLIGHT_STATE = "sys.qf.vehicle.headlight_state";
     private static final long MCU_REASSERT_MS = 30_000;
+    private static final long COLOR_PREVIEW_MS = 3_000;
+    // the MCU's report of the ILL wire, as the framework passes it on
+    private static final String ACTION_HEADLIGHT_STATE = "com.qf.action.headlight_state";
+    private static final String EXTRA_HEADLIGHT_STATE = "extra_headlight_state";
+    private static final long PROP_FORCE_TIMEOUT_MS = 500, PROP_FORCE_RETRY_MS = 30_000;
+    private static final long NIGHT_LOAD_DELAY_MS = 2_500, CAPTURE_HOLD_MS = 3_000;
+    private boolean wireHeadlights;             // what the ILL wire last said: handed back to the system when CAN mode ends
+    private boolean propForceFailed;            // no root: the system's headlight state cannot be held
+    private long lastPropForceMs;
+    private long captureHoldUntilMs;            // the night keys are being restored: do not capture them yet
 
     // Edge-detection for the real (clock-based) day<->night transition, independent of
     // Lights-Override-forced uiMode flips - null means "unknown yet" so the very first tick after
@@ -144,6 +154,7 @@ public class WRightService extends Service implements LocationListener,
     private static final long MANUAL_SETTLE_MS = 5_000;
     private long manualSettleUntilMs;
     private int lastSeenLive = -1;
+    private boolean lastSeenDark;               // the theme the manual-brightness watch saw last
     /** the user set the brightness by hand in the daytime: the day curve stays off until the next wake (ACC_ON) or sunset */
     private volatile boolean manualDayOverride;
 
@@ -175,6 +186,10 @@ public class WRightService extends Service implements LocationListener,
                 case Intent.ACTION_TIME_CHANGED:
                 case Intent.ACTION_TIMEZONE_CHANGED:
                     if (accOn) recomputeAndApply(true);
+                    break;
+                case ACTION_HEADLIGHT_STATE:
+                    boolean wire = intent.getBooleanExtra(EXTRA_HEADLIGHT_STATE, false);
+                    bgHandler.post(() -> onWireReport(wire));
                     break;
             }
         }
@@ -217,6 +232,13 @@ public class WRightService extends Service implements LocationListener,
         lastLon = Double.longBitsToDouble(Prefs.getLong(this, Prefs.KEY_LAST_LON, Double.doubleToLongBits(0)));
         hasFix = Prefs.getLong(this, Prefs.KEY_LAST_FIX_TIME, 0) > 0;
 
+        // 1.3 and earlier had Headlights from CAN on by default and left the head unit set up for it: after an update that
+        // has it off, that is handed back at the first wake
+        if (!Prefs.get(this).contains(Prefs.KEY_CAN_HOLDS_UNIT)) {
+            Prefs.putBool(this, Prefs.KEY_CAN_HOLDS_UNIT, Prefs.get(this).contains(Prefs.KEY_LAST_LAT)
+                    && ("false".equals(SysProp.get("persist.sys.headlight_enable", "")) || BacklightColorControl.isStoredOff()));
+        }
+
         Prefs.get(this).registerOnSharedPreferenceChangeListener(this);
 
         createNotificationChannel();
@@ -231,6 +253,9 @@ public class WRightService extends Service implements LocationListener,
         filter.addAction(ACTION_QUICKBOOT_POWEROFF_HTC);
         filter.addAction(Intent.ACTION_TIME_CHANGED);
         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        filter.addAction(ACTION_HEADLIGHT_STATE);
+        // before wRight forces anything: what the system holds now is the wire's state
+        wireHeadlights = SysProp.getBoolean(PROP_HEADLIGHT_STATE, false);
         registerReceiver(receiver, filter);
 
         // before anything can write the night profile keys: what is there now is the user's own
@@ -279,9 +304,9 @@ public class WRightService extends Service implements LocationListener,
         accOn = false;
         cancelPendingWork();
         applyGateOpen = false;
-        // The dimmed colour goes into the persistent property too (the one the head unit restores from on its next
-        // start), so a restore from it comes back dim, and releaseDimmer leaves the strip alone while the ignition is off.
-        if (headlightsOn && lastDimmedRgb != -1 && Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false)) {
+        // With the ILL wire in charge the dimmed colour goes into what the head unit restores from on its next start, so a
+        // restore comes back dim, and releaseButtons leaves the strip alone while the ignition is off.
+        if (!canMode() && headlightsOn && lastDimmedRgb != -1 && Prefs.getBool(this, Prefs.KEY_DIMMER_ENABLED, false)) {
             Prefs.putInt(this, PREF_LAST_DIMMED_RGB, lastDimmedRgb);
             BacklightColorControl.apply(lastDimmedRgb, true);
         }
@@ -290,6 +315,8 @@ public class WRightService extends Service implements LocationListener,
         // before wRight had corrected the state. Only when wRight is the one deciding (the CAN lights state): with the ILL wire
         // in charge the MCU keeps its own say.
         if (canMode()) {
+            BacklightColorControl.apply(BacklightColorControl.OFF, false);
+            BacklightColorControl.store(this, BacklightColorControl.OFF);
             McuControl.setBacklightLights(false);
             BrightnessControl.runRoot("setprop persist.sys.headlight_enable false");
             mcuSentState = 0;
@@ -319,6 +346,8 @@ public class WRightService extends Service implements LocationListener,
         bgHandler.removeCallbacks(gpsFallbackRunnable);
         bgHandler.removeCallbacks(wakeConfigRunnable);
         bgHandler.removeCallbacks(locationRetry);
+        bgHandler.removeCallbacks(endColorPreview);
+        bgHandler.removeCallbacks(loadActiveProfile);
         mainHandler.removeCallbacks(reassertBrightnessRunnable);
     }
 
@@ -337,23 +366,67 @@ public class WRightService extends Service implements LocationListener,
      *  moment to settle. */
     private void wakeConfigStage() {
         // The ambient strip's own memory of its color doesn't necessarily survive the MCU's side of a sleep cycle - reassert
-        // ours so it's not left stale. If the lights were on when the ignition went off, the dimmer was driving the strip: bring
-        // it back at the last dimmed colour. The user's full colour here is the flash of full brightness on wake; the dimmer
-        // takes over as soon as wFabia's state is fresh again (and releaseDimmer restores the full colour if it never does).
-        int dimmedOnWake = wakeDimmedColour();
-        if (dimmedOnWake != -1) {
-            BacklightColorControl.apply(dimmedOnWake, false);
+        // ours so it's not left stale. With the CAN state in charge the strip is dark until that state says the lights are on.
+        // With the ILL wire: if the lights were on when the ignition went off, the dimmer was driving the strip, so bring it
+        // back at the last dimmed colour. The user's full colour here is the flash of full brightness on wake; the dimmer
+        // takes over as soon as wFabia's state is fresh again (and releaseButtons restores the full colour if it never does).
+        if (canMode()) {
+            applyCanStrip();
         } else {
-            BacklightColorControl.apply(Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889));
+            int dimmedOnWake = wakeDimmedColour();
+            if (dimmedOnWake != -1) {
+                BacklightColorControl.apply(dimmedOnWake, false);
+            } else {
+                BacklightColorControl.apply(userColor());
+            }
+            if (Prefs.getBool(this, Prefs.KEY_CAN_HOLDS_UNIT, false)) releaseUnit();
         }
         // The MCU forgets what we told it across its own sleep cycle, and CarSettings sends its stored
         // headlight_enable again at every start: say it again.
         mcuSentState = -1;
         syncMcu(true);
         // Belt and suspenders: if the user poked around in CarSettings and re-enabled its own auto-dark-mode logic, put it
-        // back to sleep on every wake, not only at service startup.
-        ConfigServiceControl.disableStockAutoDarkMode(this);
+        // back to sleep on every wake, not only at service startup - but only while Dark Mode makes the theme wRight's job.
+        if (darkModeOn()) ConfigServiceControl.disableStockAutoDarkMode(this);
     }
+
+    // --- button backlight --------------------------------------------------------------------------------------
+    // With Headlights from CAN the strip is lit only while the CAN state says the lights are on, and dark means RGB 0: the
+    // MCU's own on/off follows the ILL wire, which lags behind. What the head unit stores is held at black the whole time,
+    // so nothing it sends by itself can light the strip, and no stale colour is left behind.
+
+    private int userColor() {
+        return Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889);
+    }
+
+    /** CAN mode only: the strip and the stored colour as they belong right now. */
+    private void applyCanStrip() {
+        Prefs.putBool(this, Prefs.KEY_CAN_HOLDS_UNIT, true);
+        BacklightColorControl.store(this, BacklightColorControl.OFF);
+        showCanStrip();
+    }
+
+    /** CAN mode only: the live strip. While the dimmer drives it, the dimmer's next step writes the colour. */
+    private void showCanStrip() {
+        lastButtonsRgb = -1;
+        if (!accOn || !headlightsOn) {
+            BacklightColorControl.apply(BacklightColorControl.OFF, false);
+        } else if (!buttonsActive()) {
+            BacklightColorControl.apply(userColor(), false);
+        }
+    }
+
+    /** the user's colour on the strip and in the head unit's store: the ILL wire decides when it is lit */
+    private void restoreUserStrip() {
+        lastButtonsRgb = -1;
+        BacklightColorControl.apply(userColor(), false);
+        BacklightColorControl.store(this, userColor());
+    }
+
+    /** the end of a colour preview made while the lights are off */
+    private final Runnable endColorPreview = () -> {
+        if (accOn && canMode() && !headlightsOn) showCanStrip();
+    };
 
     /** Opens the way for everything that depends on the time of day (dark mode, Night Shift, brightness): the first fresh GPS fix
      *  of the wake, or the fallback if none arrives in time. Until then nothing time-dependent is written, so the wake does not
@@ -363,6 +436,7 @@ public class WRightService extends Service implements LocationListener,
         applyGateOpen = true;
         Log.i(TAG, "apply gate open (" + why + ")");
         recomputeAndApply(true);
+        if (canMode()) scheduleProfileLoad(NIGHT_LOAD_DELAY_MS);
     }
 
     @Override
@@ -373,6 +447,9 @@ public class WRightService extends Service implements LocationListener,
     @Override
     public void onDestroy() {
         restoreSavedNightBrightness();
+        // nothing would light the buttons again once the service is gone
+        if (accOn && canMode()) restoreUserStrip();
+        if (canMode()) forceSystemHeadlight(wireHeadlights);
         super.onDestroy();
         try { unregisterReceiver(receiver); } catch (IllegalArgumentException ignored) {}
         try { locationManager.removeUpdates(this); } catch (SecurityException ignored) {}
@@ -533,15 +610,17 @@ public class WRightService extends Service implements LocationListener,
         // frames from the CANable) and says on. No valid state - after the wake, with the CANable missing, or when wFabia is
         // not there - means off. Only with the CAN source switched off does the MCU's own state (the ILL wire) decide.
         boolean canMode = canMode();
-        boolean on = canMode ? canIsSource() && canLightsOn : SysProp.getBoolean(PROP_HEADLIGHT_STATE, false);
+        Boolean faked = DebugCanReceiver.lights;       // bench testing only
+        boolean on = !canMode ? SysProp.getBoolean(PROP_HEADLIGHT_STATE, false)
+                : faked != null ? faked : canIsSource() && canLightsOn;
         Status.putBool(this, Status.KEY_HEADLIGHTS_ON, on);
         if (on != headlightsOn) {
             Log.i(TAG, "headlights " + (on ? "ON" : "OFF") + " (source=" + (canMode ? "can" : "mcu") + " pipe=" + (pipe == null ? "-" : pipe.status()) + ")");
             headlightsOn = on;
             manualSettleUntilMs = SystemClock.elapsedRealtime() + MANUAL_SETTLE_MS;     // CarSettingService reacts to the edge
-            // Order matters for latency and flashes: the dimmer's values go out first (the strip keeps its last dimmed
-            // colour while the lights are off, so it comes on at that colour), then the MCU is told, and only then the
-            // slow schedule logic runs.
+            // Order matters for latency and flashes: the dimmer's values and the strip's colour (or black) go out first,
+            // then the MCU is told, and only then the slow schedule logic runs.
+            if (canMode) showCanStrip();
             if (dimmerLoopRunning) dimmerStep();
             syncMcu(false);
             if (on && dimmerActive()) {
@@ -550,24 +629,89 @@ public class WRightService extends Service implements LocationListener,
                     bgHandler.postDelayed(() -> { lastDisplayWritten = -1; if (dimmerLoopRunning) dimmerStep(); }, delay);
                 }
             }
+            // before the schedule logic: a theme change makes the system load a profile, picked by this state
+            if (canMode) forceSystemHeadlight(on);
             recomputeAndApply(false);
-            onHeadlightEdge(on);
+            scheduleProfileLoad(BRIGHTNESS_REASSERT_DELAY_MS);
         } else {
             syncMcu(false);
+            if (canMode && accOn && SysProp.getBoolean(PROP_HEADLIGHT_STATE, on) != on) takeBackFromWire();
         }
     }
 
-    /** The MCU used to tell CarSettings about every headlight edge, and CarSettings then picked the matching night profile.
-     *  With the MCU out of the picture wRight does that one step itself: at night, and while the dimmer is not driving
-     *  the brightness, put the user's own profile value (headlight / no headlight) on the screen. The four profile keys
-     *  themselves are only read here, never written. */
-    private void onHeadlightEdge(boolean on) {
-        if (dimmerActive() || !lastEffectiveDark) return;       // the dimmer owns it / daytime is applyBrightness()'s job
-        final int value = on ? BrightnessControl.readNightHeadlight(this) : BrightnessControl.readNightNoHeadlight(this);
-        if (value > 0) {
-            // CarSettingService may also react to this edge: give it time, then put the value on top
-            mainHandler.postDelayed(() -> BrightnessControl.applyLive(this, value), BRIGHTNESS_REASSERT_DELAY_MS);
+    // --- brightness profiles ------------------------------------------------------------------------------------
+    // The system keeps four brightness values: theme (dark = night keys) x headlights. Its slider saves into, and its theme
+    // switch loads from, the one picked by sys.qf.vehicle.headlight_state. With Headlights from CAN wRight keeps that
+    // property on the CAN state, so the ILL wire has no say in which profile is active.
+
+    /** The MCU reported the ILL wire: the framework has just overwritten the property with it, and is about to put the
+     *  wire's profile on the screen. */
+    private void onWireReport(boolean wire) {
+        wireHeadlights = wire;
+        if (!accOn || !canMode()) return;
+        Log.i(TAG, "ILL wire reports headlights " + (wire ? "ON" : "OFF") + ", CAN says " + (headlightsOn ? "ON" : "OFF"));
+        if (wire != headlightsOn) takeBackFromWire();
+    }
+
+    /** The system's headlight state differs from CAN: put it back, and the active profile's brightness with it. */
+    private void takeBackFromWire() {
+        if (propForceFailed && SystemClock.elapsedRealtime() - lastPropForceMs < PROP_FORCE_RETRY_MS) return;
+        if (!forceSystemHeadlight(headlightsOn)) return;
+        manualSettleUntilMs = SystemClock.elapsedRealtime() + MANUAL_SETTLE_MS;   // what changes now is not the user
+        scheduleProfileLoad(BRIGHTNESS_REASSERT_DELAY_MS);
+    }
+
+    /** Writes the system's headlight state through root and waits until it reads back. False without root. */
+    private boolean forceSystemHeadlight(boolean on) {
+        if (SysProp.getBoolean(PROP_HEADLIGHT_STATE, !on) == on) return true;
+        lastPropForceMs = SystemClock.elapsedRealtime();
+        boolean sent = BrightnessControl.runRoot("setprop " + PROP_HEADLIGHT_STATE + " " + on);
+        while (sent && SysProp.getBoolean(PROP_HEADLIGHT_STATE, !on) != on
+                && SystemClock.elapsedRealtime() - lastPropForceMs < PROP_FORCE_TIMEOUT_MS) {
+            SystemClock.sleep(10);
         }
+        boolean done = SysProp.getBoolean(PROP_HEADLIGHT_STATE, !on) == on;
+        if (done) Log.i(TAG, "system headlight state set to " + (on ? "ON" : "OFF"));
+        else if (!propForceFailed) Log.w(TAG, "could not set " + PROP_HEADLIGHT_STATE + " (no root?)");
+        propForceFailed = !done;
+        return done;
+    }
+
+    private void scheduleProfileLoad(long delayMs) {
+        bgHandler.removeCallbacks(loadActiveProfile);
+        bgHandler.postDelayed(loadActiveProfile, delayMs);
+    }
+
+    /** Puts the active profile on the screen. With the CAN state in charge that is the theme's profile for the CAN lights,
+     *  in both themes; with the ILL wire only the night brightness, the rest is the system's job. The profile keys are only
+     *  read here. */
+    private final Runnable loadActiveProfile = this::loadProfile;
+
+    private void loadProfile() {
+        if (!accOn || !applyGateOpen || dimmerActive()) return;       // the dimmer owns the screen
+        if (Boolean.FALSE.equals(lastNightWindow) && keepFullOn()) return;
+        boolean dark;
+        if (canMode()) {
+            dark = ThemeControl.isDarkActive(this);
+            // by day, in the light theme, a running Day Brightness curve owns the screen
+            if (!dark && Boolean.FALSE.equals(lastNightWindow) && !manualDayOverride
+                    && Prefs.getBool(this, Prefs.KEY_BRIGHTNESS_ENABLED, false)) return;
+        } else {
+            if (!nightProfileInUse()) return;                         // daytime is applyBrightness()'s job
+            dark = true;
+        }
+        int value = BrightnessControl.readProfile(this, dark, headlightsOn);
+        if (value <= 0) return;
+        BrightnessControl.applyLive(this, value);
+        Log.i(TAG, "profile loaded: " + BrightnessControl.profileKey(dark, headlightsOn) + " = " + value);
+    }
+
+    /** Is the night brightness the one that belongs on the screen? wRight's own decision while Dark Mode is on, otherwise
+     *  what the system theme really is - except that by day an enabled Day Brightness curve keeps the screen. */
+    private boolean nightProfileInUse() {
+        if (darkModeOn()) return lastEffectiveDark;
+        if (!ThemeControl.isDarkActive(this)) return false;
+        return Boolean.TRUE.equals(lastNightWindow) || !Prefs.getBool(this, Prefs.KEY_BRIGHTNESS_ENABLED, false);
     }
 
     /** Passes the lights state on to the head unit, as measured on it: RPC_SendHeadLightState(false) is what puts the button
@@ -582,15 +726,29 @@ public class WRightService extends Service implements LocationListener,
         boolean changed = state != mcuSentState;
         if (!changed && !force && now - lastMcuAssertMs < MCU_REASSERT_MS) return;
         McuControl.setBacklightLights(headlightsOn);
+        if (!headlightsOn) BacklightColorControl.apply(BacklightColorControl.OFF, false);   // repeated like the call above
+        // a colour picked in CarSettings, or its start, replaces the held black: put it back
+        if (!BacklightColorControl.isStoredOff()) BacklightColorControl.store(this, BacklightColorControl.OFF);
         lastMcuAssertMs = now;
         if (changed || force) BrightnessControl.runRoot("setprop persist.sys.headlight_enable " + headlightsOn);
         mcuSentState = state;
     }
 
+    /** CAN mode is over: the user's colour again, the MCU follows the ILL wire, and the head unit's stored settings say so
+     *  too. */
+    private void releaseUnit() {
+        restoreUserStrip();
+        McuControl.setBacklightLights(false);       // RPC_SendHeadLightState(true), the stock "Headlight Detection" on
+        BrightnessControl.runRoot("setprop persist.sys.headlight_enable true");
+        mcuSentState = -1;
+        Prefs.putBool(this, Prefs.KEY_CAN_HOLDS_UNIT, false);
+        Log.i(TAG, "head unit handed back from CAN mode");
+    }
+
     /** wRight decides the lights from the CAN state (not the MCU's own wire): switched on, and the pipe exists. The state may
      *  be invalid - then the lights are off. */
     private boolean canMode() {
-        return Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, true) && pipe != null;
+        return Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, false) && pipe != null;
     }
 
     /** the CAN lights state is usable: canMode, and wFabia's state is fresh and valid */
@@ -702,13 +860,13 @@ public class WRightService extends Service implements LocationListener,
      *  logic (the day curve) or the user's night profile says */
     private void releaseButtons() {
         Log.i(TAG, "dimmer released (buttons)");
-        // Lights off with the CAN state in charge: the MCU switches the strip off, and its colour stays the last dimmed one
-        // so it comes back at that colour (not at full) when the lights go on. Otherwise the user's colour goes back.
-        // Also kept while the ignition is off: the pipe going stale then is not the lights going off, and the user's full colour
-        // written now is what the head unit would come back with on wake.
-        boolean keepDimmedColour = (!headlightsOn && canMode()) || !accOn;
-        if (!keepDimmedColour) {
-            BacklightColorControl.apply(Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889));
+        // With the CAN state in charge: black while the lights or the ignition are off, else the user's colour. With the ILL
+        // wire the user's colour goes back, except while the ignition is off: the pipe going stale then is not the lights going
+        // off, and the user's full colour written now is what the head unit would come back with on wake.
+        if (canMode()) {
+            showCanStrip();
+        } else if (accOn) {
+            BacklightColorControl.apply(userColor());
             lastButtonsRgb = -1;
         }
         buttonsSmoother.clear();
@@ -721,7 +879,9 @@ public class WRightService extends Service implements LocationListener,
         lastDisplayWritten = -1;
         displaySmoother.clear();
         recomputeAndApply(true);
-        if (lastEffectiveDark) {
+        if (canMode()) {
+            loadProfile();
+        } else if (lastEffectiveDark) {
             int value = headlightsOn ? BrightnessControl.readNightHeadlight(this) : BrightnessControl.readNightNoHeadlight(this);
             if (value > 0) BrightnessControl.applyLive(this, value);
         }
@@ -771,17 +931,14 @@ public class WRightService extends Service implements LocationListener,
         Status.putLong(this, Status.KEY_SUNSET_MILLIS, sun.sunsetUtcMillis);
 
         // Checking which functions are enabled
-        boolean darkModeEnabled = Prefs.getBool(this, Prefs.KEY_DARK_MODE_ENABLED, true);
-        boolean lightsOverrideEnabled = Prefs.getBool(this, Prefs.KEY_LIGHTS_OVERRIDE_ENABLED, false);
+        boolean darkModeEnabled = darkModeOn();
+        boolean lightsOverrideEnabled = lightsOverrideOn();
 
-        // Is true if Dark Mode is on and it's night currently
-        boolean scheduleWantsDark = darkModeEnabled && nightWindow;
+        // The theme wRight wants; null while Dark Mode is off: the theme is then left alone
+        Boolean wantDark = ThemeControl.resolveTarget(darkModeEnabled, lightsOverrideEnabled, nightWindow, headlightsOn);
 
-        // Is true if Lights Override is enabled and the headlights are on
-        boolean lightsForceDark = lightsOverrideEnabled && headlightsOn;
-
-        // Is true if it's time to set the dark mode or the lights are on
-        boolean effectiveDark = scheduleWantsDark || lightsForceDark;
+        // "It's night" for the dimmer's night-only option; with Dark Mode off the clock decides
+        boolean effectiveDark = wantDark != null ? wantDark : nightWindow;
         lastEffectiveDark = effectiveDark;
 
         // Get current saved night brightness values
@@ -802,6 +959,7 @@ public class WRightService extends Service implements LocationListener,
                     // We restore the saved brightness values. This prevents the brightness being at the day value
                     // in the night after service restart.
                     restoreSavedNightBrightness();
+                    startNightLoad();
                 }
             }
 
@@ -824,6 +982,7 @@ public class WRightService extends Service implements LocationListener,
         if (lastNightWindow != null && !lastNightWindow && nightWindow) {
             manualDayOverride = false;                 // a new night: the next day starts with the curve again
             restoreSavedNightBrightness();
+            startNightLoad();
         }
         // We capture the brightness if the loop has already ran once,
         // it was night time before and it's day right now.
@@ -838,7 +997,7 @@ public class WRightService extends Service implements LocationListener,
         // preferences so that they can be restored the next day:
 
         // If it's night
-        if (nightWindow) {
+        if (nightWindow && SystemClock.elapsedRealtime() >= captureHoldUntilMs) {
             // Get the current brightness values for the night
             int headlight = BrightnessControl.readNightHeadlight(this);
             int noHeadlight = BrightnessControl.readNightNoHeadlight(this);
@@ -866,6 +1025,10 @@ public class WRightService extends Service implements LocationListener,
         boolean brightnessDue = fullTick || headlightsOn != lastBrightnessHeadlights;
         lastBrightnessHeadlights = headlightsOn;
         if (brightnessDue) applyBrightness();
+        // Keep 100% is held on every tick, not only when the curve is due
+        if (!nightWindow && keepFullOn()) holdFullBrightness();
+
+        boolean settledDark = wantDark != null ? wantDark : currentlyDark;
 
         // Settled-state edge detection for the Lights-Override-during-day case: CarSettingService
         // resolves brightness off the combination of uiMode and headlight state, and without root
@@ -875,15 +1038,19 @@ public class WRightService extends Service implements LocationListener,
         // not on the other two combinations (day+headlights-on, night+headlights-off), which are
         // deliberately left alone. At night this is moot anyway: applyBrightness() no-ops once
         // nightWindow is true, so this can't regress the real schedule-based transition.
-        boolean nightLightsOnSettled = effectiveDark && headlightsOn;
-        boolean dayHeadlightsOffSettled = !effectiveDark && !headlightsOn;
+        boolean nightLightsOnSettled = settledDark && headlightsOn;
+        boolean dayHeadlightsOffSettled = !settledDark && !headlightsOn;
         boolean enteringNightLightsOn = nightLightsOnSettled && !lastNightLightsOnSettled;
         boolean enteringDayHeadlightsOff = dayHeadlightsOffSettled && !lastDayHeadlightsOffSettled;
         lastNightLightsOnSettled = nightLightsOnSettled;
         lastDayHeadlightsOffSettled = dayHeadlightsOffSettled;
 
-        if (currentlyDark != effectiveDark) manualSettleUntilMs = SystemClock.elapsedRealtime() + MANUAL_SETTLE_MS;   // the uiMode flip re-resolves brightness
-        ThemeControl.setDark(this, effectiveDark);
+        if (wantDark != null) {
+            if (currentlyDark != wantDark) {
+                manualSettleUntilMs = SystemClock.elapsedRealtime() + MANUAL_SETTLE_MS;   // the uiMode flip re-resolves brightness
+            }
+            ThemeControl.setDark(this, wantDark);
+        }
 
         if (enteringNightLightsOn || enteringDayHeadlightsOff) {
             // Give CarSettingService's resolver time to actually stomp screen_brightness off its
@@ -899,6 +1066,13 @@ public class WRightService extends Service implements LocationListener,
         applyNightShift(now, sun);
 
         updateNotification(sun, nightWindow);
+    }
+
+    /** After a restore of the night keys: give the writes time to land, then show the active profile. */
+    private void startNightLoad() {
+        captureHoldUntilMs = SystemClock.elapsedRealtime() + CAPTURE_HOLD_MS;
+        manualSettleUntilMs = SystemClock.elapsedRealtime() + MANUAL_SETTLE_MS;
+        scheduleProfileLoad(NIGHT_LOAD_DELAY_MS);
     }
 
     /** Restores the user's real night brightness (captured by captureNightBrightness() at the
@@ -925,9 +1099,14 @@ public class WRightService extends Service implements LocationListener,
         if (noHeadlight > 0) Prefs.putInt(this, Prefs.KEY_SAVED_NIGHT_NO_HEADLIGHT_BRIGHTNESS, noHeadlight);
     }
 
-    /** The night profile keys only need priming when the headlights override can force the dark theme in the daytime. */
+    private boolean darkModeOn() {
+        return Prefs.getBool(this, Prefs.KEY_DARK_MODE_ENABLED, true);
+    }
+
+    /** Lights Override only counts on top of Dark Mode. The night profile keys only need priming when it can force the dark
+     *  theme in the daytime. */
     private boolean lightsOverrideOn() {
-        return Prefs.getBool(this, Prefs.KEY_LIGHTS_OVERRIDE_ENABLED, false);
+        return darkModeOn() && Prefs.getBool(this, Prefs.KEY_LIGHTS_OVERRIDE_ENABLED, false);
     }
 
     /** First run (or after the saved values were lost): what the night profile keys hold now is the night brightness the user
@@ -952,26 +1131,49 @@ public class WRightService extends Service implements LocationListener,
         long now = SystemClock.elapsedRealtime();
         boolean night = Boolean.TRUE.equals(lastNightWindow);
         boolean day = Boolean.FALSE.equals(lastNightWindow);
+        // a theme change, whoever made it, makes the system load another profile: that is not a change by hand
+        boolean themeDark = ThemeControl.isDarkActive(this);
+        if (themeDark != lastSeenDark) {
+            lastSeenDark = themeDark;
+            manualSettleUntilMs = now + MANUAL_SETTLE_MS;
+        }
         if (live <= 0 || !accOn || !(night || day) || dimmerActive() || dimmerWasActive || now < manualSettleUntilMs
                 || lastSeenLive <= 0) {
+            lastSeenLive = live;
+            return;
+        }
+        // the wire has just taken the system over: this change is its doing, pollHeadlight() takes it back
+        if (canMode() && !propForceFailed && SysProp.getBoolean(PROP_HEADLIGHT_STATE, headlightsOn) != headlightsOn) {
             lastSeenLive = live;
             return;
         }
         if (live == lastSeenLive) return;
         lastSeenLive = live;
         if (live == BrightnessControl.lastLiveWritten()) return;
+        if (day && keepFullOn()) return;           // holdFullBrightness() puts it back
         if (day) {
             // by hand in the daytime: the day curve stops until the next wake, and the night keys get this value (when the
             // lights override can need them) instead of the curve's
             if (!manualDayOverride) Log.i(TAG, "manual day brightness " + live + ": day curve paused until the next wake");
             manualDayOverride = true;
+            // with the CAN state in charge it also goes into the active profile, or the next lights change would load the
+            // old value over it (the system's slider saves there itself, other ways of changing the brightness do not)
+            if (canMode()) {
+                boolean dark = ThemeControl.isDarkActive(this);
+                Log.i(TAG, "manual brightness " + live + " saved to " + BrightnessControl.profileKey(dark, headlightsOn));
+                BrightnessControl.setProfile(this, dark, headlightsOn, live);
+            }
             if (lightsOverrideOn()) BrightnessControl.primeNightProfiles(this, live);
             Status.putInt(this, Status.KEY_BRIGHTNESS_PCT, STATUS_BRIGHTNESS_MANUAL);
             return;
         }
-        Log.i(TAG, "manual night brightness " + live + " (headlights " + (headlightsOn ? "on" : "off") + ") saved");
-        Prefs.putInt(this, headlightsOn ? Prefs.KEY_SAVED_NIGHT_HEADLIGHT_BRIGHTNESS : Prefs.KEY_SAVED_NIGHT_NO_HEADLIGHT_BRIGHTNESS, live);
-        BrightnessControl.setNightProfile(this, headlightsOn, live);
+        // into the active profile only: the theme's, for the current lights state
+        boolean dark = ThemeControl.isDarkActive(this);
+        Log.i(TAG, "manual brightness " + live + " saved to " + BrightnessControl.profileKey(dark, headlightsOn));
+        if (dark) {
+            Prefs.putInt(this, headlightsOn ? Prefs.KEY_SAVED_NIGHT_HEADLIGHT_BRIGHTNESS : Prefs.KEY_SAVED_NIGHT_NO_HEADLIGHT_BRIGHTNESS, live);
+        }
+        BrightnessControl.setProfile(this, dark, headlightsOn, live);
     }
 
     private void applyNightShift(long now, SunCalculator.SunTimes sun) {
@@ -1038,6 +1240,12 @@ public class WRightService extends Service implements LocationListener,
             return;
         }
 
+        if (keepFullOn()) {
+            holdFullBrightness();
+            Status.putInt(this, Status.KEY_BRIGHTNESS_PCT, 100);
+            return;
+        }
+
         if (manualDayOverride) {
             // the user set the brightness by hand: leave it alone (and the day profile keys with it) until the next wake
             Status.putInt(this, Status.KEY_BRIGHTNESS_PCT, STATUS_BRIGHTNESS_MANUAL);
@@ -1058,6 +1266,20 @@ public class WRightService extends Service implements LocationListener,
         if (!dimmerActive()) BrightnessControl.apply(this, value255);
         if (lightsOverrideOn()) BrightnessControl.primeNightProfiles(this, value255);
         Status.putInt(this, Status.KEY_BRIGHTNESS_PCT, (int) Math.round(pct));
+    }
+
+    /** Day Brightness with "Keep 100%": full brightness all day instead of the curve. */
+    private boolean keepFullOn() {
+        return Prefs.getBool(this, Prefs.KEY_BRIGHTNESS_ENABLED, false)
+                && Prefs.getBool(this, Prefs.KEY_BRIGHTNESS_KEEP_FULL, false);
+    }
+
+    /** Daytime only. A change by hand does not stick. The night keys are held too when Lights Override can force the dark
+     *  theme by day. The dimmer, if it is set to drive the screen by day, still owns it. */
+    private void holdFullBrightness() {
+        manualDayOverride = false;
+        if (dimmerActive()) return;
+        BrightnessControl.hold(this, 255, lightsOverrideOn());
     }
 
     private static double clamp01(double v) {
@@ -1124,14 +1346,32 @@ public class WRightService extends Service implements LocationListener,
         // reasserted by this service only once, on ACC_ON) - routing it through a full
         // recompute+notification-rebuild on every single RGB tick during a drag was spamming
         // NotificationManager badly enough to hit its rate limit for no benefit.
+        if (Prefs.KEY_CAN_HOLDS_UNIT.equals(key)) return;
         if (Prefs.KEY_BACKLIGHT_COLOR.equals(key)) {
             lastButtonsRgb = -1;            // the dimmer re-derives its scaled colour from the new base at its next step
+            // MainActivity shows the colour as it is picked; with the lights off (CAN) the strip goes dark again shortly after
+            bgHandler.removeCallbacks(endColorPreview);
+            if (accOn && canMode() && !headlightsOn) bgHandler.postDelayed(endColorPreview, COLOR_PREVIEW_MS);
             return;
         }
         if (!accOn) return;     // asleep: the setting is picked up at ACC_ON
         bgHandler.post(() -> {
+            // switching Day Brightness or Keep 100% starts afresh: an earlier change by hand no longer pauses the curve
+            if (Prefs.KEY_BRIGHTNESS_ENABLED.equals(key) || Prefs.KEY_BRIGHTNESS_KEEP_FULL.equals(key)) {
+                manualDayOverride = false;
+                BrightnessControl.forgetWrites();
+            }
+            if (Prefs.KEY_DARK_MODE_ENABLED.equals(key) && darkModeOn()) ConfigServiceControl.disableStockAutoDarkMode(this);
             updateDimmerLoop();
+            if (Prefs.KEY_LIGHTS_FROM_CAN.equals(key) && !canMode()) forceSystemHeadlight(wireHeadlights);
             pollHeadlight();
+            if (Prefs.KEY_LIGHTS_FROM_CAN.equals(key)) {
+                if (canMode()) {
+                    applyCanStrip();
+                } else {
+                    releaseUnit();
+                }
+            }
             recomputeAndApply(true);
         });
     }

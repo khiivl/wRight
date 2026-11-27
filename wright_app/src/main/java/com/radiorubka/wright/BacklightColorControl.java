@@ -1,5 +1,6 @@
 package com.radiorubka.wright;
 
+import android.content.Context;
 import android.graphics.Color;
 import android.os.IBinder;
 import android.util.Log;
@@ -18,6 +19,9 @@ import java.lang.reflect.Method;
  */
 public class BacklightColorControl {
     private static final String TAG = "wRight_Backlight";
+    private static final String PROP_COLOR = "persist.sys.color.light.value";
+    /** all channels at zero: the button backlight is dark, whatever the MCU does with its power */
+    public static final int OFF = 0;
 
     private static Object mcuManagerInstance;
     private static Method sendQicaidengMethod;
@@ -59,18 +63,32 @@ public class BacklightColorControl {
         if (persist) persistLastColor(rgb);
     }
 
-    /** Best-effort only - CarSettings itself writes this for next-boot restore, but an
-     *  untrusted app's write to property_service can be blocked by SELinux depending on the
-     *  property's policy label. The RPC call above is what actually drives the hardware live,
-     *  so a failure here is harmless either way. */
+    /** Sets what the head unit is left holding and sends to the strip on its own: the property (keyboard protocol) and
+     *  CarSettings' picked colour (sent at its start, on ACC changes and on the backlight / power keys). Does not touch
+     *  the strip itself. */
+    public static void store(Context context, int rgb) {
+        persistLastColor(rgb);
+        // CarSettings keeps its colour as an opaque ARGB int; "off" is plain 0
+        ConfigServiceControl.setStoredBacklightColor(context, rgb == OFF ? OFF : 0xFF000000 | rgb);
+    }
+
+    /** is the stored property still the held black? */
+    public static boolean isStoredOff() {
+        return String.valueOf(OFF).equals(SysProp.get(PROP_COLOR, ""));
+    }
+
+    /** The app's own write to a persist.sys property can be refused by SELinux, so it is read back and written through the
+     *  root shell if it did not take. */
     private static void persistLastColor(int rgb) {
+        String value = String.valueOf(rgb);
         try {
             if (setPropMethod == null) {
                 Class<?> sp = Class.forName("android.os.SystemProperties");
                 setPropMethod = sp.getMethod("set", String.class, String.class);
             }
-            setPropMethod.invoke(null, "persist.sys.color.light.value", String.valueOf(rgb));
+            setPropMethod.invoke(null, PROP_COLOR, value);
         } catch (Exception ignored) {
         }
+        if (!value.equals(SysProp.get(PROP_COLOR, ""))) BrightnessControl.runRoot("setprop " + PROP_COLOR + " " + value);
     }
 }

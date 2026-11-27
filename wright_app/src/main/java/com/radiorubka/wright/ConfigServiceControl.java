@@ -19,6 +19,7 @@ public class ConfigServiceControl {
     private static final String TAG = "wRight_ConfigService";
     private static final String KEY_DARK_MODE_AUTO = "dark_mode_auto";
     private static final String KEY_DARK_MODE_HEADLIGHT = "dark_mode_headlight";
+    private static final String KEY_BACKLIGHT_COLOR = "color_picker_set";
 
     private static Object configInfoManager;
     private static Method updateMethod;
@@ -29,6 +30,22 @@ public class ConfigServiceControl {
         if (configInfoManager != null) {
             updateMethod = configInfoManager.getClass()
                     .getMethod("updateConfigItemInfo", String.class, String.class);
+        }
+    }
+
+    /** CarSettings' own button backlight colour (config key color_picker_set): what it and the framework send to the MCU
+     *  by themselves. */
+    public static void setStoredBacklightColor(Context context, int color) {
+        try {
+            ensure(context);
+            if (configInfoManager == null || updateMethod == null) {
+                Log.w(TAG, "config_service not available, stored backlight colour not written");
+                return;
+            }
+            updateMethod.invoke(configInfoManager, KEY_BACKLIGHT_COLOR, String.valueOf(color));
+            Log.i(TAG, KEY_BACKLIGHT_COLOR + " = " + color);
+        } catch (Exception e) {
+            Log.w(TAG, "could not write " + KEY_BACKLIGHT_COLOR, e);
         }
     }
 

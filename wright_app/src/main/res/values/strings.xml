@@ -20,6 +20,7 @@
     <string name="card_brightness_subtitle">Ramps between min / max over the day</string>
     <string name="fader_min">Min</string>
     <string name="fader_max">Max</string>
+    <string name="toggle_keep_full">Keep 100%</string>
 
     <string name="card_backlight_title">Backlight Color</string>
     <string name="card_backlight_subtitle">Sets the ambient light RGB</string>

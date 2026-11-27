@@ -136,6 +136,35 @@ public class BrightnessControl {
         lastPrimedNightValue255 = clamped;
     }
 
+    private static long lastHoldDayMs, lastHoldNightMs;
+    private static final long HOLD_KEYS_GAP_MS = 5_000;
+
+    /** For a value that must stay (Keep 100%): the screen is put back at once, the two DAY keys - and the NIGHT keys too if
+     *  asked - whenever they differ. The key writes need root, so they are not retried more than every few seconds. */
+    public static synchronized void hold(Context context, int value255, boolean nightKeysToo) {
+        applyLive(context, value255);
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastHoldDayMs >= HOLD_KEYS_GAP_MS && (querySystemIntRaw(context, KEY_DAY_HEADLIGHT, -1) != value255
+                || querySystemIntRaw(context, KEY_DAY_NO_HEADLIGHT, -1) != value255)) {
+            lastHoldDayMs = now;
+            putSystemIntsRoot(context, KEY_DAY_HEADLIGHT, value255, KEY_DAY_NO_HEADLIGHT, value255);
+        }
+        if (nightKeysToo && now - lastHoldNightMs >= HOLD_KEYS_GAP_MS
+                && (readNightHeadlight(context) != value255 || readNightNoHeadlight(context) != value255)) {
+            lastHoldNightMs = now;
+            putSystemIntsRoot(context, KEY_NIGHT_HEADLIGHT, value255, KEY_NIGHT_NO_HEADLIGHT, value255);
+        }
+        // what the curve wrote last is no longer what is stored: it must write again when it takes over
+        lastAppliedValue255 = null;
+        lastPrimedNightValue255 = null;
+    }
+
+    /** Drops what was written last, so that the next curve or priming write really happens. */
+    public static synchronized void forgetWrites() {
+        lastAppliedValue255 = null;
+        lastPrimedNightValue255 = null;
+    }
+
     /** Writes the NIGHT profile keys directly - used to restore the user's saved real night
      *  preference right before the genuine (clock-based) transition into night, so
      *  CarSettingService's resolver reads the correct value the instant ui_night_mode flips,
@@ -150,10 +179,22 @@ public class BrightnessControl {
         lastPrimedNightValue255 = null;
     }
 
-    /** Writes ONE night profile key (headlight or no headlight): the night brightness the user set by hand, saved as it is. */
-    public static void setNightProfile(Context context, boolean headlight, int value255) {
-        putSystemIntsRoot(context, headlight ? KEY_NIGHT_HEADLIGHT : KEY_NIGHT_NO_HEADLIGHT, Math.max(1, Math.min(255, value255)));
+    /** The one profile key that is active for a theme and a lights state: the dark theme uses the night keys. */
+    static String profileKey(boolean dark, boolean headlights) {
+        if (dark) return headlights ? KEY_NIGHT_HEADLIGHT : KEY_NIGHT_NO_HEADLIGHT;
+        return headlights ? KEY_DAY_HEADLIGHT : KEY_DAY_NO_HEADLIGHT;
+    }
+
+    /** What the active profile holds, -1 if it cannot be read. */
+    public static int readProfile(Context context, boolean dark, boolean headlights) {
+        return querySystemIntRaw(context, profileKey(dark, headlights), -1);
+    }
+
+    /** Writes ONE profile key, the active one: a brightness the user set by hand. The other three stay as they are. */
+    public static void setProfile(Context context, boolean dark, boolean headlights, int value255) {
+        putSystemIntsRoot(context, profileKey(dark, headlights), Math.max(1, Math.min(255, value255)));
         lastPrimedNightValue255 = null;
+        lastAppliedValue255 = null;
     }
 
     /** Reads back the NIGHT profile keys - used right before we resume day-priming (i.e. right

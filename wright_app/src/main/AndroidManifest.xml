@@ -77,6 +77,18 @@
             </intent-filter>
         </receiver>
 
+        <!-- Debug-only: fakes the CAN lights over adb (see DebugCanReceiver). DUMP keeps ordinary apps out. -->
+        <receiver
+            android:name="com.radiorubka.wright.DebugCanReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.radiorubka.wright.DEBUG_SET_CAN_LIGHTS" />
+                <action android:name="com.radiorubka.wright.DEBUG_CLEAR_CAN_LIGHTS" />
+            </intent-filter>
+        </receiver>
+
     </application>
 
 </manifest>

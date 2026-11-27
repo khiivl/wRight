@@ -85,7 +85,13 @@ public class MainActivity extends AppCompatActivity {
         if (color == null) return;
         pendingColor = null;
         lastColorApplyAtMs = android.os.SystemClock.uptimeMillis();
-        BacklightColorControl.apply(color);
+        // With Headlights from CAN the head unit's stored colour stays black and WRightService decides when the strip is
+        // lit, so a picked colour is only shown live here.
+        BacklightColorControl.apply(color, !lightsFromCan());
+    }
+
+    private boolean lightsFromCan() {
+        return Prefs.getBool(this, Prefs.KEY_LIGHTS_FROM_CAN, false);
     }
 
     private interface Check {
@@ -106,7 +112,7 @@ public class MainActivity extends AppCompatActivity {
         inflateAndBindContentView();
 
         ContextCompat.startForegroundService(this, new Intent(this, WRightService.class));
-        BacklightColorControl.apply(Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889));
+        if (!lightsFromCan()) BacklightColorControl.apply(Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889));
     }
 
     /** Everything that depends on the current theme's resources (colors, the app_background
@@ -199,7 +205,7 @@ public class MainActivity extends AppCompatActivity {
             Prefs.importFromJson(this, json);
             Toast.makeText(this, R.string.import_success, Toast.LENGTH_SHORT).show();
             buildCards();
-            BacklightColorControl.apply(Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889));
+            if (!lightsFromCan()) BacklightColorControl.apply(Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889));
         } catch (Exception e) {
             Toast.makeText(this, R.string.import_failed, Toast.LENGTH_SHORT).show();
         }
@@ -297,6 +303,17 @@ public class MainActivity extends AppCompatActivity {
 
     // --- cards ------------------------------------------------------------------------------
 
+    private View lightsOverrideCard;
+
+    /** Lights Override only works on top of Dark Mode: greyed out and not tappable while that is off. Its switch keeps
+     *  the saved position. */
+    private void updateLightsOverrideAvailability() {
+        if (lightsOverrideCard == null) return;
+        boolean available = Prefs.getBool(this, Prefs.KEY_DARK_MODE_ENABLED, true);
+        lightsOverrideCard.setAlpha(available ? 1f : 0.35f);
+        lightsOverrideCard.findViewById(R.id.card_switch).setEnabled(available);
+    }
+
     private void buildCards() {
         cardContainer.removeAllViews();
         canContainer.removeAllViews();
@@ -308,8 +325,9 @@ public class MainActivity extends AppCompatActivity {
         addCard(R.string.card_dark_mode_title, R.string.card_dark_mode_subtitle,
                 Prefs.KEY_DARK_MODE_ENABLED, true, R.color.card_dark_mode, basis, null);
 
-        addCard(R.string.card_lights_override_title, R.string.card_lights_override_subtitle,
+        lightsOverrideCard = addCard(R.string.card_lights_override_title, R.string.card_lights_override_subtitle,
                 Prefs.KEY_LIGHTS_OVERRIDE_ENABLED, false, R.color.card_lights_override, basis, null);
+        updateLightsOverrideAvailability();
 
         addCard(R.string.card_night_shift_title, R.string.card_night_shift_subtitle,
                 Prefs.KEY_NIGHT_SHIFT_ENABLED, false, R.color.card_night_shift, basis, faderRow -> {
@@ -334,6 +352,14 @@ public class MainActivity extends AppCompatActivity {
                             Prefs.getInt(this, Prefs.KEY_BRIGHTNESS_MAX, 100), "%",
                             R.color.card_brightness,
                             v -> Prefs.putInt(this, Prefs.KEY_BRIGHTNESS_MAX, v));
+                    // Keep 100% replaces the curve, so Min / Max are greyed out while it is on
+                    boolean keepFull = Prefs.getBool(this, Prefs.KEY_BRIGHTNESS_KEEP_FULL, false);
+                    View min = faderRow.getChildAt(0), max = faderRow.getChildAt(1);
+                    setFadersAvailable(!keepFull, min, max);
+                    addToggle(faderRow, R.string.toggle_keep_full, keepFull, R.color.card_brightness, checked -> {
+                        Prefs.putBool(this, Prefs.KEY_BRIGHTNESS_KEEP_FULL, checked);
+                        setFadersAvailable(!checked, min, max);
+                    });
                 });
 
         addCard(R.string.card_backlight_title, R.string.card_backlight_subtitle,
@@ -342,7 +368,7 @@ public class MainActivity extends AppCompatActivity {
         // the CAN integration is an internal feature: its own section at the very bottom, below the status and import/export
         targetContainer = canContainer;
         addCard(R.string.card_can_lights_title, R.string.card_can_lights_subtitle,
-                Prefs.KEY_LIGHTS_FROM_CAN, true, R.color.card_lights_override, basis, null);
+                Prefs.KEY_LIGHTS_FROM_CAN, false, R.color.card_lights_override, basis, null);
 
         // next to "Headlights from CAN": the two share a row in landscape
         addCard(R.string.card_dimmer_night_title, R.string.card_dimmer_night_subtitle,
@@ -374,7 +400,7 @@ public class MainActivity extends AppCompatActivity {
         void build(LinearLayout faderRow);
     }
 
-    private void addCard(int titleRes, int subtitleRes, String prefKey, boolean defaultOn,
+    private View addCard(int titleRes, int subtitleRes, String prefKey, boolean defaultOn,
                           int accentColorRes, float flexBasisPercent, FaderBuilder faders) {
         View cardView = LayoutInflater.from(this).inflate(R.layout.item_feature_card, targetContainer, false);
         MaterialCardView card = cardView.findViewById(R.id.card_root);
@@ -398,6 +424,7 @@ public class MainActivity extends AppCompatActivity {
             switchView.setOnCheckedChangeListener((btn, checked) -> {
                 Prefs.putBool(this, prefKey, checked);
                 faderRow.setAlpha(checked ? 1f : 0.35f);
+                if (Prefs.KEY_DARK_MODE_ENABLED.equals(prefKey)) updateLightsOverrideAvailability();
             });
             faderRow.setAlpha(switchView.isChecked() ? 1f : 0.35f);
         }
@@ -413,6 +440,7 @@ public class MainActivity extends AppCompatActivity {
         lp.setAlignSelf(AlignItems.FLEX_START);
         cardView.setLayoutParams(lp);
         targetContainer.addView(cardView);
+        return cardView;
     }
 
     /** Accent color only shows up on the switch when it's ON; OFF always reads as a neutral
@@ -503,6 +531,44 @@ public class MainActivity extends AppCompatActivity {
 
     /** A compact link to the matching Android system settings screen, for testers who want to
      *  cross-check what wRight is actually driving against the OS's own UI for it. */
+    private interface BoolConsumer { void accept(boolean value); }
+
+    /** A labelled switch inside a card's fader row. */
+    private void addToggle(LinearLayout parentRow, int labelRes, boolean initial, int accentColorRes, BoolConsumer onChange) {
+        float dp = getResources().getDisplayMetrics().density;
+
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams columnLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        columnLp.setMarginStart((int) (4 * dp));
+        column.setLayoutParams(columnLp);
+
+        TextView label = new TextView(this);
+        label.setText(labelRes);
+        label.setTextColor(ContextCompat.getColor(this, R.color.text_theme_aware_2));
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+
+        MaterialSwitch toggle = new MaterialSwitch(this);
+        applySwitchColors(toggle, ContextCompat.getColor(this, accentColorRes));
+        toggle.setChecked(initial);
+        toggle.setOnCheckedChangeListener((button, checked) -> onChange.accept(checked));
+
+        column.addView(label);
+        column.addView(toggle);
+        parentRow.addView(column);
+    }
+
+    /** Greys faders out and stops them taking input. */
+    private void setFadersAvailable(boolean available, View... columns) {
+        for (View column : columns) {
+            column.setAlpha(available ? 1f : 0.35f);
+            ViewGroup group = (ViewGroup) column;
+            for (int i = 0; i < group.getChildCount(); i++) group.getChildAt(i).setEnabled(available);
+        }
+    }
+
     private void addSystemSettingsButton(LinearLayout parentRow, String settingsAction, int accentColorRes) {
         int accent = ContextCompat.getColor(this, accentColorRes);
         float dp = getResources().getDisplayMetrics().density;
