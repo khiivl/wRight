@@ -23,6 +23,10 @@ public class Prefs {
     public static final String KEY_BRIGHTNESS_MAX = "brightness_max"; // 1-100 (%)
     public static final String KEY_BRIGHTNESS_KEEP_FULL = "brightness_keep_full"; // default false: 100% all day, no curve
     public static final String KEY_BACKLIGHT_COLOR = "backlight_color"; // 0xRRGGBB
+    // the colour published for companion apps, see HighlightColor
+    public static final String KEY_HIGHLIGHT_COLOR = "highlight_color";   // 0xRRGGBB
+    public static final String KEY_HIGHLIGHT_MIRROR = "highlight_mirror"; // default false; true: publish backlight_color
+    public static final int DEFAULT_COLOR = 0x028889;
     public static final String KEY_SUNRISE_OFFSET_MIN = "sunrise_offset_min"; // -30..30
     public static final String KEY_SUNSET_OFFSET_MIN = "sunset_offset_min"; // -30..30
 

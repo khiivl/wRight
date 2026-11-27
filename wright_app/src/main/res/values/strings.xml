@@ -25,6 +25,10 @@
     <string name="card_backlight_title">Backlight Color</string>
     <string name="card_backlight_subtitle">Sets the ambient light RGB</string>
 
+    <string name="card_highlight_title">Highlight Color</string>
+    <string name="card_highlight_subtitle">Shared with companion apps in persist.sys.wright.highlight_color. Needs root</string>
+    <string name="toggle_same_as_buttons">Same as buttons</string>
+
     <string name="section_can">Vehicle (CAN, via wFabia)</string>
     <string name="card_can_lights_title">Headlights from CAN</string>
     <string name="card_can_lights_subtitle">Lights state from the car\'s CAN bus via wFabia, no ILL wire needed</string>

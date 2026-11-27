@@ -130,6 +130,7 @@ public class WRightService extends Service implements LocationListener,
     private static final String PROP_HEADLIGHT_STATE = "sys.qf.vehicle.headlight_state";
     private static final long MCU_REASSERT_MS = 30_000;
     private static final long COLOR_PREVIEW_MS = 3_000;
+    private static final long HIGHLIGHT_PUBLISH_DELAY_MS = 300;
     // the MCU's report of the ILL wire, as the framework passes it on
     private static final String ACTION_HEADLIGHT_STATE = "com.qf.action.headlight_state";
     private static final String EXTRA_HEADLIGHT_STATE = "extra_headlight_state";
@@ -267,6 +268,9 @@ public class WRightService extends Service implements LocationListener,
             pollHeadlight();                 // react at once, not on the next 1.5 s tick
             if (dimmerLoopRunning) dimmerStep();   // and drive the outputs now, not on the next loop tick
         });
+
+        // not tied to the wake: the colour does not depend on the time of day or the ignition
+        bgHandler.post(publishHighlight);
 
         // A service start (boot, update, app restart) is a wake like any other.
         beginWakeSequence("service start");
@@ -422,6 +426,8 @@ public class WRightService extends Service implements LocationListener,
         BacklightColorControl.apply(userColor(), false);
         BacklightColorControl.store(this, userColor());
     }
+
+    private final Runnable publishHighlight = () -> HighlightColor.publish(this);
 
     /** the end of a colour preview made while the lights are off */
     private final Runnable endColorPreview = () -> {
@@ -1347,6 +1353,12 @@ public class WRightService extends Service implements LocationListener,
         // recompute+notification-rebuild on every single RGB tick during a drag was spamming
         // NotificationManager badly enough to hit its rate limit for no benefit.
         if (Prefs.KEY_CAN_HOLDS_UNIT.equals(key)) return;
+        if (HighlightColor.dependsOn(key)) {
+            // once the slider has settled: a root shell write for every step of a drag would be wasted
+            bgHandler.removeCallbacks(publishHighlight);
+            bgHandler.postDelayed(publishHighlight, HIGHLIGHT_PUBLISH_DELAY_MS);
+            if (!Prefs.KEY_BACKLIGHT_COLOR.equals(key)) return;     // nothing else depends on the highlight settings
+        }
         if (Prefs.KEY_BACKLIGHT_COLOR.equals(key)) {
             lastButtonsRgb = -1;            // the dimmer re-derives its scaled colour from the new base at its next step
             // MainActivity shows the colour as it is picked; with the lights off (CAN) the strip goes dark again shortly after

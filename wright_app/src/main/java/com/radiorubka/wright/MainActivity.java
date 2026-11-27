@@ -363,7 +363,20 @@ public class MainActivity extends AppCompatActivity {
                 });
 
         addCard(R.string.card_backlight_title, R.string.card_backlight_subtitle,
-                null, true, R.color.card_backlight, 100f, this::buildBacklightCard);
+                null, true, R.color.card_backlight, 100f, faderRow ->
+                        buildColorPicker(faderRow, Prefs.KEY_BACKLIGHT_COLOR, this::scheduleColorApply));
+
+        // the colour for companion apps; WRightService publishes it when these settings change
+        addCard(R.string.card_highlight_title, R.string.card_highlight_subtitle,
+                null, true, R.color.card_backlight, 100f, faderRow -> {
+                    boolean mirror = Prefs.getBool(this, Prefs.KEY_HIGHLIGHT_MIRROR, false);
+                    View picker = buildColorPicker(faderRow, Prefs.KEY_HIGHLIGHT_COLOR, color -> { });
+                    setAvailableDeep(picker, !mirror);
+                    addToggle(faderRow, R.string.toggle_same_as_buttons, mirror, R.color.card_backlight, checked -> {
+                        Prefs.putBool(this, Prefs.KEY_HIGHLIGHT_MIRROR, checked);
+                        setAvailableDeep(picker, !checked);
+                    });
+                });
 
         // the CAN integration is an internal feature: its own section at the very bottom, below the status and import/export
         targetContainer = canContainer;
@@ -603,22 +616,35 @@ public class MainActivity extends AppCompatActivity {
         parentRow.addView(button);
     }
 
-    // --- backlight color card -----------------------------------------------------------------
+    // --- color pickers ------------------------------------------------------------------------
+
+    /** Greys a whole block out and stops everything in it from taking input. */
+    private void setAvailableDeep(View view, boolean available) {
+        view.setAlpha(available ? 1f : 0.35f);
+        setEnabledDeep(view, available);
+    }
+
+    private static void setEnabledDeep(View view, boolean enabled) {
+        view.setEnabled(enabled);
+        if (!(view instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); i++) setEnabledDeep(group.getChildAt(i), enabled);
+    }
 
     /** Three RGB sliders, a hex field, and a preview swatch, all kept in sync with each other -
-     *  whichever one the user just touched updates the other two plus the preview, then pushes
-     *  the new color live via BacklightColorControl. isUpdatingUi guards against the programmatic
+     *  whichever one the user just touched updates the other two plus the preview, then stores
+     *  the new color under prefKey and hands it to onPick. isUpdatingUi guards against the programmatic
      *  updates that sync triggers from re-triggering each other (same pattern wDSP itself uses
      *  for its own two-way-bound controls). */
-    private void buildBacklightCard(LinearLayout faderRow) {
+    private View buildColorPicker(LinearLayout faderRow, String prefKey, IntConsumer onPick) {
         float dp = getResources().getDisplayMetrics().density;
-        int initial = Prefs.getInt(this, Prefs.KEY_BACKLIGHT_COLOR, 0x028889);
+        int initial = Prefs.getInt(this, prefKey, Prefs.DEFAULT_COLOR);
         boolean[] isUpdatingUi = {false};
 
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
-        block.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        // all of the row, less what a toggle beside it takes
+        block.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         LinearLayout sliderRow = new LinearLayout(this);
         sliderRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -667,17 +693,17 @@ public class MainActivity extends AppCompatActivity {
             hexInput.setText(String.format("#%06X", color));
             isUpdatingUi[0] = false;
             previewBg.setColor(0xFF000000 | color);
-            Prefs.putInt(this, Prefs.KEY_BACKLIGHT_COLOR, color);
-            scheduleColorApply(color);
+            Prefs.putInt(this, prefKey, color);
+            onPick.accept(color);
         };
 
         hexInput.setText(String.format("#%06X", initial));
         hexInput.setOnEditorActionListener((v, actionId, event) -> {
-            applyHexInput(hexInput, sliders, isUpdatingUi, previewBg);
+            applyHexInput(hexInput, sliders, isUpdatingUi, previewBg, prefKey, onPick);
             return false;
         });
         hexInput.setOnFocusChangeListener((v, hasFocus) -> {
-            if (!hasFocus) applyHexInput(hexInput, sliders, isUpdatingUi, previewBg);
+            if (!hasFocus) applyHexInput(hexInput, sliders, isUpdatingUi, previewBg, prefKey, onPick);
         });
 
         previewBg.setColor(0xFF000000 | initial);
@@ -695,6 +721,7 @@ public class MainActivity extends AppCompatActivity {
         block.addView(sliderRow);
         block.addView(hexRow);
         faderRow.addView(block);
+        return block;
     }
 
     private Slider buildRgbSlider(LinearLayout parentRow, String name, int initial, int accentColorRes, IntConsumer onChange) {
@@ -739,7 +766,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void applyHexInput(android.widget.EditText hexInput, Slider[] sliders, boolean[] isUpdatingUi,
-                                android.graphics.drawable.GradientDrawable previewBg) {
+                                android.graphics.drawable.GradientDrawable previewBg, String prefKey, IntConsumer onPick) {
         String text = hexInput.getText().toString().trim();
         if (text.startsWith("#")) text = text.substring(1);
         if (!text.matches("[0-9A-Fa-f]{6}")) return;
@@ -752,8 +779,8 @@ public class MainActivity extends AppCompatActivity {
         isUpdatingUi[0] = false;
 
         previewBg.setColor(0xFF000000 | color);
-        Prefs.putInt(this, Prefs.KEY_BACKLIGHT_COLOR, color);
-        scheduleColorApply(color);
+        Prefs.putInt(this, prefKey, color);
+        onPick.accept(color);
     }
 
     // --- setup banners ------------------------------------------------------------------------
